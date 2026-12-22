@@ -4,17 +4,114 @@ on:
   schedule:
     - cron: "0 0 * * *"
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths: [".github/workflows/generate-profile-repo-pins.yml"]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: profile-repo-pins-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  update-pins:
-    runs-on: ubuntu-latest
+  render:
+    # The pinned upstream Linux binary requires glibc 2.43.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    env:
+      PIN_REPOS: KDY0829/sisicallcall,KDY0829/GrabIT-Android,KDY0829/train_YOLOX-Nano_by_640x640,KDY0829/unigen-back,KDY0829/unigen-front,KDY0829/dacon-data-segmentation_and_train
     steps:
-      - uses: profile-icons/readme-repo-pins-src@v1
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
         with:
-          gh_api_token: ${{ secrets.GITHUB_TOKEN }}
-          gh_username: KDY0829
-          num_repo_pins: 6
-          theme: github_soft
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          repository: profile-icons/github-repo-pins
+          ref: c5ac844103d00972f2ea03e8454af29093a2ffd1
+          path: pin-generator
+          persist-credentials: false
+      - name: Install binary corresponding to pinned source
+        run: bash pin-generator/scripts/setup-bin.sh pin-generator
+      - name: Render and validate six cards without modifying the profile README
+        env:
+          GH_API_TOKEN: ${{ github.token }}
+          GH_USERNAME: KDY0829
+          GH_REPO_OWNER: KDY0829
+          GH_REPO_NAME: KDY0829/KDY0829
+          THEME: github_soft
+          NUM_REPO_PINS: "6"
+          REPO_NAMES_EXCLUSIVE: ${{ env.PIN_REPOS }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/pin-render"
+          mkdir -p "$stage" "$RUNNER_TEMP/cards"
+          cp README.md "$stage/README.md"
+          (
+            cd "$stage"
+            "$REPO_PINS_BIN" --themes "$REPO_PINS_SRC_DIR/files/themes.json"
+          )
+          python3 - "$stage" "$RUNNER_TEMP/cards" <<'PY'
+          import os
+          import shutil
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          ns = "{http://www.w3.org/2000/svg}"
+          source = Path(sys.argv[1]) / "repo_pin_imgs"
+          target = Path(sys.argv[2])
+          names = [repo.split("/", 1)[1] for repo in os.environ["PIN_REPOS"].split(",")]
+          files = sorted(source.glob("*.svg"))
+          if len(files) != len(names):
+              raise SystemExit(f"Expected {len(names)} SVGs, found {len(files)}")
+          by_name = {}
+          for svg in files:
+              root = ET.parse(svg).getroot()
+              name = root.findtext(ns + "title")
+              if root.tag != ns + "svg" or name not in names or name in by_name:
+                  raise SystemExit(f"Unexpected card identity: {name!r}")
+              by_name[name] = svg
+          for i, name in enumerate(names):
+              shutil.copyfile(by_name[name], target / f"{i}.svg")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: profile-cards
+          path: ${{ runner.temp }}/cards/*.svg
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    needs: render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          ref: generated
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: profile-cards
+          path: ${{ runner.temp }}/cards
+      - name: Update only the existing six card files
+        run: |
+          set -euo pipefail
+          files=()
+          for i in {0..5}; do
+            file="repo_pin_imgs/$i.svg"
+            test -s "$RUNNER_TEMP/cards/$i.svg"
+            cp "$RUNNER_TEMP/cards/$i.svg" "$file"
+            files+=("$file")
+          done
+          git add -- "${files[@]}"
+          if git diff --cached --quiet; then
+            echo "Cards already up to date"
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Auto-update profile repo pins'
+          git push origin HEAD:refs/heads/generated
