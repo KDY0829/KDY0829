@@ -17,7 +17,8 @@ concurrency:
 
 jobs:
   render:
-    runs-on: ubuntu-24.04
+    # The pinned upstream Linux binary requires glibc 2.43.
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     env:
       PIN_REPOS: KDY0829/sisicallcall,KDY0829/GrabIT-Android,KDY0829/train_YOLOX-Nano_by_640x640,KDY0829/unigen-back,KDY0829/unigen-front,KDY0829/dacon-data-segmentation_and_train
